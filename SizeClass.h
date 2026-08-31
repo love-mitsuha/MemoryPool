@@ -5,7 +5,8 @@ class SizeClass
 private:
     /* data */
 public:
-    static std::size_t getIndex(size_t size);
+    static size_t getIndex(size_t size);
+    static size_t roundUp(size_t size);
 
 private:
     SizeClass(/* args */);

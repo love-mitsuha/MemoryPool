@@ -75,5 +75,38 @@ bool ThreadCache::shouldReturnToCentralCache(size_t index)
 }
 void ThreadCache::returnToCentralCache(void* start,size_t size)
 {
+    size_t index=SizeClass::getIndex(size);
+    size_t alignedSize=SizeClass::roundUp(size);
+    size_t totalNum=freeListSize_[index];
+    if (totalNum<=1) return; // 如果总数只有一个则不归还
+    // 将一部分保留在空闲链表中 其余返回给中心缓存
+    size_t keepNum=std::max(totalNum/4,size_t(1));
+    size_t returnNum=totalNum-keepNum;
+    char* current=static_cast<char*>(start);
+    char* splitNode=current; // 分割的节点
+    for (size_t i = 0; i < keepNum-1; i++)
+    {
+        // 指向下一个node
+        splitNode=reinterpret_cast<char*>(*reinterpret_cast<void**>(splitNode));
+        if (splitNode==nullptr)
+        {
+            // 如果链表提前结束 更新实际的返回数量
+            returnNum=totalNum-(i+1);
+            break;
+        }
+    }
+    if (splitNode!=nullptr)
+    {
+        // 获得splitNode的下一空闲块地址
+        void* nextNode=*reinterpret_cast<void**>(splitNode);
+        *reinterpret_cast<void**>(splitNode)=nullptr; // 断开splitNode
+        // 更新空闲链表
+        freeList_[index]=start;
+        // 更新空闲链表计数
+        freeListSize_[index]=keepNum;
+        //TODO 剩余部分返回给中心缓存
+
+    }
     
+
 }
