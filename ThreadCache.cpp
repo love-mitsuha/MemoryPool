@@ -1,4 +1,5 @@
-#include<ThreadCache.h>
+#include"ThreadCache.h"
+#include"CentralCache.h"
 void* ThreadCache::allocate(size_t size)
 {
     // 0大小分配最小单位
@@ -30,8 +31,8 @@ void* ThreadCache::allocate(size_t size)
 }
 void* ThreadCache::fetchFromCentralCache(size_t index)
 {
-    // TODO 从中心缓存批量获取内存
-    void* start;
+    // 从中心缓存批量获取内存
+    void* start=CentralCache::getInstance().fetchRange(index);
 
     if (!start) return nullptr; // 如果获取不到说明内存空间不足
     // 取第一个返回 其余加入空闲链表
@@ -64,7 +65,7 @@ void ThreadCache::deallocate(void* ptr,size_t size)
     freeListSize_[index]++;
     if (shouldReturnToCentralCache(index))
     {
-        // TODO 是否需要将内存回收给中心缓存
+        returnToCentralCache(freeList_[index],size);
     }
 
 }
@@ -104,9 +105,10 @@ void ThreadCache::returnToCentralCache(void* start,size_t size)
         freeList_[index]=start;
         // 更新空闲链表计数
         freeListSize_[index]=keepNum;
-        //TODO 剩余部分返回给中心缓存
-
+        //剩余部分返回给中心缓存
+        if (returnNum>0 && nextNode!=nullptr)
+        {
+            CentralCache::getInstance().returnRange(nextNode,returnNum*alignedSize,index);
+        }
     }
-    
-
 }

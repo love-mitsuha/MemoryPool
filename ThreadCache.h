@@ -1,8 +1,7 @@
+#include"Config.h"
 #include<array>
 #include<cstddef> //size_t
 #include<malloc.h>
-#include<SizeClass.h>
-#include<Config.h>
 // 单例模式
 class ThreadCache
 {
@@ -16,8 +15,11 @@ public:
     }
     void* allocate(size_t size);
     void deallocate(void* ptr,size_t size);
+    // 从中心缓存中批量获取内存
     void* fetchFromCentralCache(size_t index);
+    // 判断是否要将自由链表中的内存块返回给中心缓存
     bool shouldReturnToCentralCache(size_t index);
+    // 将ThreadFreeList_中的空闲块部分返回给中心缓存
     void returnToCentralCache(void* start,size_t size);
 
 private:
