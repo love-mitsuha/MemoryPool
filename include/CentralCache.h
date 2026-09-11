@@ -1,8 +1,11 @@
+#pragma once
 #include"Config.h"
 #include<cstddef>
 #include<atomic>
 #include<array>
 #include<thread>
+namespace zhouMemoryPool
+{
 // 中心缓存管理一块内存span
 // SpanTracker用于记录span信息
 struct SpanTracker
@@ -27,17 +30,17 @@ public:
     void* fetchRange(size_t index);
     // 将线程缓存内存块归还给中心缓存
     void returnRange(void* start,size_t size,size_t index);
-    // 更新spanTracker的空闲块计数
-    void updateSpanFreeCount(SpanTracker* tracker,size_t newFreeBlocks,size_t index);
+    
 
 private:
-    CentralCache(/* args */);
+    CentralCache();
     ~CentralCache();
     // 根据地址确定空闲块属于哪个span
     SpanTracker* getSpanTracker(void* blockAddr);
     // 中心缓存从页缓存中取span
     void* fetchFromPageCache(size_t size);
-
+    // 更新spanTracker的空闲块计数
+    void updateSpanFreeCount(SpanTracker* tracker,size_t newFreeBlocks,size_t index);
 
 private:
     // 中心缓存空闲链表 凡需要访问这个链表都要原子操作
@@ -51,18 +54,11 @@ private:
     static const size_t MAX_COUNT_DELAY=48; // 最大延迟计数
     std::array<std::atomic<size_t>,FREE_LIST_SIZE>delayCounts_; // 每种block的延迟计数
     std::array<std::chrono::steady_clock::time_point,FREE_LIST_SIZE> lastReturnTimes_;
-    static const std::chrono::microseconds DELAY_INTERVAL_;
+    static const std::chrono::milliseconds DELAY_INTERVAL_;
 
     // 判断是否需要执行延迟归还
     bool shouldPerformDelayReturn(size_t index,size_t currentCount,std::chrono::steady_clock::time_point currentTime);
     // 将CentralFreeList中的空闲块归还 但归还的操作仅是更新spanTracker中的空闲块计数 然后释放链表头指针
     void performDelayReturn(size_t index);
 };
-
-CentralCache::CentralCache(/* args */)
-{
-}
-
-CentralCache::~CentralCache()
-{
 }

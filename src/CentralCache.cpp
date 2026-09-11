@@ -1,13 +1,38 @@
-#include"CentralCache.h"
-#include"PageCache.h"
+#include"../include/CentralCache.h"
+#include"../include/PageCache.h"
 #include<unordered_map>
+namespace zhouMemoryPool
+{
+const std::chrono::milliseconds CentralCache::DELAY_INTERVAL_{1000};
+
+
+CentralCache::CentralCache()
+{
+    for (auto& ptr:centralFreeList_)
+    {
+        ptr.store(nullptr,std::memory_order_relaxed);
+    }
+    for (auto& lock:locks_)
+    {
+        lock.clear();
+    }
+    for (auto& count:delayCounts_)
+    {
+        count.store(0,std::memory_order_relaxed);
+    }
+    for (auto& time:lastReturnTimes_)
+    {
+        time=std::chrono::steady_clock::now();
+    }
+    spanCount_.store(0,std::memory_order_relaxed);
+}
 void* CentralCache::fetchRange(size_t index)
 {
     if (index>=FREE_LIST_SIZE)
     {
         return nullptr;
     }
-    // 自旋锁保护
+    // 由于中心缓存只有一个 多线程会并发执行fetchRange 所以要上自旋锁
     while (locks_[index].test_and_set(std::memory_order_acquire))
     {
         // 当前线程主动放弃CPU时间片 避免忙等
@@ -32,32 +57,39 @@ void* CentralCache::fetchRange(size_t index)
             // 分割获取的内存块
             char* start=static_cast<char*>(result);
             // 计算实际分配页数和块数
-            size_t numPages=(size<=SPAN_PAGES*PageCache::PAGE_SIZE)?SPAN_PAGES:(size+SPAN_PAGES-1)/PageCache::PAGE_SIZE;
+            size_t numPages=(size<=SPAN_PAGES*PageCache::PAGE_SIZE)?SPAN_PAGES:(size+PageCache::PAGE_SIZE-1)/PageCache::PAGE_SIZE;
             size_t blockNum=(numPages*PageCache::PAGE_SIZE)/size;
-            if (blockNum>1)
-            {
-                // 构建空闲链表
-                char* current=static_cast<char*>(start);
-                char* next=current+size;
-                for (size_t i = 1; i < blockNum; i++)
+            if (blockNum > 1) 
+            {  // 确保至少有两个块才构建链表
+                for (size_t i = 1; i < blockNum; ++i) 
                 {
-                    *reinterpret_cast<void**>(current)=next;
-                    current=next;
-                    next+=size;
+                    void* current = start + (i - 1) * size;
+                    void* next = start + i * size;
+                    *reinterpret_cast<void**>(current) = next;
                 }
-                *reinterpret_cast<void**>(current)=nullptr;
-                // 记录下一个内存块位置 取出当前内存块使用
-                void* next=*reinterpret_cast<void**>(result);
-                *reinterpret_cast<void**>(result)=nullptr;
-                // 将指针原子地存储在中心空闲链表中 并保持内存序
-                centralFreeList_[index].store(next,std::memory_order_release);
-                size_t trackerIndex=spanCount_++;
-                if (trackerIndex<spanTrackers_.size())
+                *reinterpret_cast<void**>(start + (blockNum - 1) * size) = nullptr;
+                
+                // 保存result的下一个节点
+                void* next = *reinterpret_cast<void**>(result);
+                // 将result与链表断开
+                *reinterpret_cast<void**>(result) = nullptr;
+                // 更新中心缓存
+                centralFreeList_[index].store(
+                    next, 
+                    std::memory_order_release
+                );
+                
+                // 使用无锁方式记录span信息
+                // 做记录是为了将中心缓存多余内存块归还给页缓存做准备。考虑点：
+                // 1.CentralCache 管理的是小块内存，这些内存可能不连续
+                // 2.PageCache 的 deallocateSpan 要求归还连续的内存
+                size_t trackerIndex = spanCount_++;
+                if (trackerIndex < spanTrackers_.size())
                 {
-                    spanTrackers_[trackerIndex].spanAddr.store(start,std::memory_order_release);
-                    spanTrackers_[trackerIndex].numPages.store(numPages,std::memory_order_release);
-                    spanTrackers_[trackerIndex].blockCount.store(blockNum,std::memory_order_release);
-                    spanTrackers_[trackerIndex].freeCount.store(blockNum-1,std::memory_order_release);
+                    spanTrackers_[trackerIndex].spanAddr.store(start, std::memory_order_release);
+                    spanTrackers_[trackerIndex].numPages.store(numPages, std::memory_order_release);
+                    spanTrackers_[trackerIndex].blockCount.store(blockNum, std::memory_order_release); // 共分配了blockNum个内存块
+                    spanTrackers_[trackerIndex].freeCount.store(blockNum - 1, std::memory_order_release); // 第一个块result已被分配出去，所以初始空闲块数为blockNum - 1
                 }
             }
         }
@@ -87,8 +119,8 @@ void CentralCache::returnRange(void* start,size_t size,size_t index)
     {
         return;
     }
-    size_t blockSize=(index+1)*ALIGNMENT;
-    size_t blockCount=blockSize/size;
+    size_t blockSize = (index + 1) * ALIGNMENT;
+    size_t blockCount = size / blockSize; 
     // 自旋锁保护
     while (locks_[index].test_and_set(std::memory_order_acquire))
     {
@@ -109,7 +141,7 @@ void CentralCache::returnRange(void* start,size_t size,size_t index)
         *reinterpret_cast<void**>(end)=current; // 头插法
         centralFreeList_[index].store(start,std::memory_order_release);
         // 更新延迟计数
-        size_t currentCount=delayCounts_[index].fetch_add(1,std::memory_order_relaxed);
+        size_t currentCount=delayCounts_[index].fetch_add(1,std::memory_order_relaxed)+1;
         auto currentTime=std::chrono::steady_clock::now();
         // 是否执行延迟归还
         if (shouldPerformDelayReturn(index,currentCount,currentTime))
@@ -131,7 +163,7 @@ SpanTracker* CentralCache::getSpanTracker(void* blockAddr)
     {
         void* Addr=spanTrackers_[i].spanAddr.load(std::memory_order_relaxed);
         size_t numPages=spanTrackers_[i].numPages.load(std::memory_order_relaxed);
-        if (blockAddr>=Addr && blockAddr<Addr+numPages*PageCache::PAGE_SIZE)
+        if (blockAddr>=Addr && blockAddr<static_cast<char*>(Addr)+numPages*PageCache::PAGE_SIZE)
         {
             return &spanTrackers_[i];
         }
@@ -219,11 +251,25 @@ void CentralCache::updateSpanFreeCount(SpanTracker* tracker,size_t newFreeBlocks
         {
             centralFreeList_[index].store(head);
         }
-        // TODO PageCache::deallocateSpan
+        PageCache::getInstance().deallocateSpan(spanAddr,numPages);
     }
 }
 void* CentralCache::fetchFromPageCache(size_t size)
 {
     size_t numPages=(size+PageCache::PAGE_SIZE-1)/PageCache::PAGE_SIZE;
-    // TODO 根据大小决定分配策略 PageCache::allocateSpan
+    // TODO 根据大小决定分配策略 小于32KB的统一分配8页(32KB)
+    if (size<SPAN_PAGES*PageCache::PAGE_SIZE)
+    {
+        return PageCache::getInstance().allocateSpan(SPAN_PAGES);
+    }
+    else
+    {
+        return PageCache::getInstance().allocateSpan(numPages);
+    }
+}
+CentralCache::~CentralCache()
+{
+
+}
+
 }

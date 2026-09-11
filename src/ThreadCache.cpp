@@ -1,5 +1,7 @@
-#include"ThreadCache.h"
-#include"CentralCache.h"
+#include"../include/ThreadCache.h"
+#include"../include/CentralCache.h"
+namespace zhouMemoryPool
+{
 void* ThreadCache::allocate(size_t size)
 {
     // 0大小分配最小单位
@@ -13,6 +15,7 @@ void* ThreadCache::allocate(size_t size)
         return malloc(size);
     }
     size_t index=SizeClass::getIndex(size);
+    freeListSize_[index]--;
     // 若自由链表不为空 则直接取用自由链表中的块
     if (void* ptr=freeList_[index])
     {
@@ -23,31 +26,33 @@ void* ThreadCache::allocate(size_t size)
         // 然后为了得到void**指向地址的内容 在前面加上*
         // 即reinterpret_cast<void**>(ptr)得到了解释为void**的ptr 前面加上*后得到下一块空闲块的地址
         freeList_[index]=*reinterpret_cast<void**>(ptr);
-        freeListSize_[index]--; // 更新自由链表计数
         return ptr;
     }
-    // 返回中心缓存
+    // 从中心缓存取缓存块
     return fetchFromCentralCache(index);
 }
 void* ThreadCache::fetchFromCentralCache(size_t index)
 {
     // 从中心缓存批量获取内存
     void* start=CentralCache::getInstance().fetchRange(index);
-
     if (!start) return nullptr; // 如果获取不到说明内存空间不足
     // 取第一个返回 其余加入空闲链表
     void* result=start;
     freeList_[index]=*reinterpret_cast<void**>(start);
 
-    size_t batchNum=0;
-    void* current=start;
-    // 遍历链表并计数
-    while (current!=nullptr)
+    // 更新自由链表大小
+    size_t batchNum = 0;
+    void* current = start; // 从start开始遍历
+
+    // 计算从中心缓存获取的内存块数量
+    while (current != nullptr)
     {
         batchNum++;
-        current=*reinterpret_cast<void**>(current);
+        current = *reinterpret_cast<void**>(current); // 遍历下一个内存块
     }
-    freeListSize_[index]+=batchNum-1; // 中心缓存第一个已被取走 所以减一
+
+    // 更新freeListSize_，增加获取的内存块数量
+    freeListSize_[index] += batchNum;
     return result;
 }
 void ThreadCache::deallocate(void* ptr,size_t size)
@@ -62,9 +67,11 @@ void ThreadCache::deallocate(void* ptr,size_t size)
     // 然后将空闲链表当前块的地址改为ptr 实现将ptr插入空闲链表中
     *reinterpret_cast<void**>(ptr)=freeList_[index];
     freeList_[index]=ptr;
+    // 更新对应自由链表长度
     freeListSize_[index]++;
     if (shouldReturnToCentralCache(index))
     {
+        // 这里使用的size是用户层面的 即未进行内存对齐的大小
         returnToCentralCache(freeList_[index],size);
     }
 
@@ -76,13 +83,18 @@ bool ThreadCache::shouldReturnToCentralCache(size_t index)
 }
 void ThreadCache::returnToCentralCache(void* start,size_t size)
 {
+    // 根据大小计算对应索引
     size_t index=SizeClass::getIndex(size);
+    // 获取对齐后实际块大小
     size_t alignedSize=SizeClass::roundUp(size);
+    // 获取内存块总数
     size_t totalNum=freeListSize_[index];
     if (totalNum<=1) return; // 如果总数只有一个则不归还
-    // 将一部分保留在空闲链表中 其余返回给中心缓存
+
+    // 将四分之一保留在空闲链表中 其余返回给中心缓存
     size_t keepNum=std::max(totalNum/4,size_t(1));
     size_t returnNum=totalNum-keepNum;
+    // 将内存块串成链表
     char* current=static_cast<char*>(start);
     char* splitNode=current; // 分割的节点
     for (size_t i = 0; i < keepNum-1; i++)
@@ -111,4 +123,5 @@ void ThreadCache::returnToCentralCache(void* start,size_t size)
             CentralCache::getInstance().returnRange(nextNode,returnNum*alignedSize,index);
         }
     }
+}
 }
